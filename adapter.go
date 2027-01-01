@@ -27,7 +27,8 @@ const (
 var (
 	// 判断是否实现了persist.*接口
 	_ persist.Adapter      = new(Adapter)
-	_ persist.BatchAdapter = new(Adapter)
+	_ persist.BatchAdapter     = new(Adapter)
+	_ persist.UpdatableAdapter = new(Adapter)
 	// _ persist.Dispatcher   = new(Adapter)
 
 	DefaultFieldName = FieldName{
@@ -232,23 +233,96 @@ func (a *Adapter) RemovePoliciesCtx(ctx context.Context, sec string, ptype strin
 	})
 }
 
-// // ClearPolicy clears all current policy in all instances
-// func (a *Adapter) ClearPolicy() error {
-// 	_, err := a.o.Model(a.tableName).WhereGT("id", 0).Delete()
-// 	return err
-// }
 
-// // UpdatePolicy updates policy rule from all instance.
-// func (a *Adapter) UpdatePolicy(sec string, ptype string, oldRule, newRule []string) error {
-// 	return nil
-// }
+// toFullData builds a complete row map including empty values for unused V columns.
+func (a *Adapter) toFullData(ptype string, rule []string) g.Map {
+	data := g.Map{
+		a.fieldName.PType: ptype,
+	}
+	for index := 0; index < a.fieldName.VLen; index++ {
+		if index < len(rule) {
+			data[a.fieldName.V[index]] = rule[index]
+		} else {
+			data[a.fieldName.V[index]] = ""
+		}
+	}
+	return data
+}
 
-// // UpdatePolicies updates some policy rules from all instance
-// func (a *Adapter) UpdatePolicies(sec string, ptype string, oldrules, newRules [][]string) error {
-// 	return nil
-// }
+// UpdatePolicy updates a policy rule from storage.
+func (a *Adapter) UpdatePolicy(sec string, ptype string, oldRule, newRule []string) error {
+	_, err := a.o.Ctx(a.ctx).Model(a.tableName).Safe().
+		Where(a.toData(ptype, oldRule)).
+		Data(a.toFullData(ptype, newRule)).
+		Update()
+	return err
+}
 
-// // UpdateFilteredPolicies deletes old rules and adds new rules.
-// func (a *Adapter) UpdateFilteredPolicies(sec string, ptype string, oldRules [][]string, newRules [][]string) error {
-// 	return nil
-// }
+// UpdatePolicies updates some policy rules in storage.
+func (a *Adapter) UpdatePolicies(sec string, ptype string, oldRules, newRules [][]string) error {
+	return a.o.Transaction(a.ctx, func(ctx context.Context, tx gdb.TX) error {
+		for i, oldRule := range oldRules {
+			if i >= len(newRules) {
+				break
+			}
+			_, err := tx.Model(a.tableName).Safe().Ctx(ctx).
+				Where(a.toData(ptype, oldRule)).
+				Data(a.toFullData(ptype, newRules[i])).
+				Update()
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// UpdateFilteredPolicies deletes old rules matching the filter and adds new rules.
+func (a *Adapter) UpdateFilteredPolicies(sec string, ptype string, newRules [][]string, fieldIndex int, fieldValues ...string) ([][]string, error) {
+	var oldPolicies [][]string
+	err := a.o.Transaction(a.ctx, func(ctx context.Context, tx gdb.TX) error {
+		qs := tx.Model(a.tableName).Safe().Ctx(ctx).Where(a.fieldName.PType, ptype)
+		for index := 0; index < a.fieldName.VLen; index++ {
+			if fieldIndex <= index && index < fieldIndex+len(fieldValues) {
+				val := fieldValues[index-fieldIndex]
+				if val != "" {
+					qs = qs.Where(a.fieldName.V[index], val)
+				}
+			}
+		}
+
+		res, err := qs.All()
+		if err != nil {
+			return err
+		}
+		for _, line := range res {
+			rule := make([]string, 0, a.fieldName.VLen)
+			for index := 0; index < a.fieldName.VLen; index++ {
+				v := line[a.fieldName.V[index]].String()
+				if v != "" {
+					rule = append(rule, v)
+				}
+			}
+			oldPolicies = append(oldPolicies, rule)
+		}
+
+		if _, err := qs.Delete(); err != nil {
+			return err
+		}
+
+		if len(newRules) > 0 {
+			lines := make(g.List, 0, len(newRules))
+			for _, rule := range newRules {
+				lines = append(lines, a.toData(ptype, rule))
+			}
+			if _, err := tx.Model(a.tableName).Ctx(ctx).Data(lines).Insert(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return oldPolicies, nil
+}
